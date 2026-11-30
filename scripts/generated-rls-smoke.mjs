@@ -280,11 +280,12 @@ async function initialize(token: string): Promise<any> {
   );
   const text = await response.text();
   assert(response.ok, text);
-  const payload = text
+  const ssePayload = text
     .split("\\n")
     .find((line) => line.startsWith("data: "))
     ?.slice("data: ".length);
-  assert(payload, \`initialize returned no SSE payload: \${text}\`);
+  const payload = ssePayload ?? text.trim();
+  assert(payload, \`initialize returned an empty body: \${text}\`);
   const value = JSON.parse(payload);
   assert(!value.error, JSON.stringify(value));
   return value;

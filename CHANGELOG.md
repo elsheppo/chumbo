@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.16.0 – 2026-11-29
+
+- Add resident compiled capability surfaces for stateless MCP endpoints across `createSupabaseMcp` and `chumboMcpHandler`, caching compiled schemas, pre-serialized discovery payloads, and memoized `onSurface` proofs per `(profile, scopes)` slice while isolating per-request caller context through `AsyncLocalStorage`. Registration callbacks that read request-varying context properties automatically fall back to per-request registration, and `protocol.surfaceCache: "per-request"` provides an explicit opt-out.
+- Default stateless endpoints (`protocol.subscriptions === "disabled"`) to compact `application/json` responses for standard MCP clients sending `Accept: application/json, text/event-stream`, honoring `text/event-stream` when explicitly requested without `application/json`.
+- Replace deep `structuredClone` and recursive freezing in `resultMiddleware` with shallow-frozen additive snapshots, pre-serialize presentation payloads and pre-bake static HTML in `registerMcpApp`, and construct `ctx.supabase` lazily on `auth: { mode: "public" }` requests.
+- Return `404 Not Found` (with `204` on CORS `OPTIONS` preflights) instead of `405 Method Not Allowed` for `/.well-known/oauth-protected-resource*` and `/.well-known/oauth-authorization-server*` discovery probes when OAuth is not configured (`mode: "public"`, `api-key`, or `bearer`).
+- Add Brotli and Gzip wire compression (`>= 1024` bytes, configurable via `compression` on `toNodeHandler` and `serve`) and single-buffer HTTP writes in `chumbo/node` while preserving progressive `text/event-stream` streaming.
+- Emit `Server-Timing: chumbo;dur=<ms>` metrics from `createSupabaseMcp` and `withChumbo` and include `server-timing` in `DEFAULT_MCP_EXPOSE_HEADERS`.
+
 ## 0.15.0 – 2026-11-23
 
 - Add the `chumbo/middleware` subpath (`withChumbo`, `chumboMcpHandler`, `withMcpCors`, `withMcpTransportArmor`) so Chumbo's result middleware, lifecycle events, surface proofs, access gates, and durable state compose directly as `@supabase/middleware` pipeline entries on official `@supabase/server` MCP functions, plus official-block detection and safe adoption in `chumbo setup` and `chumbo cloud setup`.

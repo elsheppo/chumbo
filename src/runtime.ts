@@ -23,6 +23,7 @@ import {
   createResultMiddlewareRunner,
   createRunSlot,
   createSurfaceProof,
+  formatServerTimingMetric,
   normalizeError,
   normalizedScopes,
   resolveActiveProfile,
@@ -33,6 +34,11 @@ import {
   type ResolvedActiveProfile,
   type RunSlot,
 } from "./internal/mcp-engine.js";
+import {
+  createResidentSurfaceEngine,
+  serveStatelessLegacyJson,
+  shouldUseLegacyJsonResponse,
+} from "./internal/resident-surface.js";
 import { getRunCorrelationInternals } from "./internal/run-correlation.js";
 import { sha256Hex } from "./internal/surface-canonical.js";
 import { issueMcpSessionId, mcpSessionId } from "./session-state.js";
@@ -243,10 +249,23 @@ function metadataPreflight(request: Request): Response | undefined {
     status: 204,
     headers: {
       "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-methods": "GET, HEAD, OPTIONS",
       "access-control-allow-headers": "authorization, content-type",
     },
   });
+}
+
+const OAUTH_PROTECTED_RESOURCE_SEGMENT =
+  "/.well-known/oauth-protected-resource";
+const OAUTH_AUTHORIZATION_SERVER_SEGMENT =
+  "/.well-known/oauth-authorization-server";
+
+function isWellKnownDiscoveryPath(pathname: string, segment: string): boolean {
+  return (
+    pathname === segment ||
+    pathname.startsWith(`${segment}/`) ||
+    pathname.endsWith(segment)
+  );
 }
 
 function runtimeVariable(name: string): string | undefined {
@@ -475,12 +494,18 @@ export function createSupabaseMcpInternal<Database = unknown>(
     value: PartialContextInput<Database>,
     initialScopes: readonly string[],
     runSlot: RunSlot,
+    lazySupabase?: () => SupabaseMcpContext<Database>["supabase"],
   ): Promise<SupabaseMcpContext<Database>> {
-    const initial = contextWithScopes(value, initialScopes, runSlot);
+    const initial = contextWithScopes(
+      value,
+      initialScopes,
+      runSlot,
+      lazySupabase,
+    );
     const resolved = options.access?.resolveScopes
       ? await options.access.resolveScopes(initial)
       : initialScopes;
-    const finalized = contextWithScopes(value, resolved, runSlot);
+    const finalized = contextWithScopes(value, resolved, runSlot, lazySupabase);
     runSlotByContext.set(finalized, runSlot);
     return finalized;
   }
@@ -533,6 +558,21 @@ export function createSupabaseMcpInternal<Database = unknown>(
     SupabaseMcpContext<Database>,
     ResolvedActiveProfile<Database>
   >();
+
+  const residentEngine = createResidentSurfaceEngine<Database>({
+    server: options.server,
+    instructions: options.instructions,
+    register: options.register,
+    lifecycle,
+    resultMiddleware,
+    legacy: options.protocol?.legacy ?? "stateless",
+    responseMode:
+      options.protocol?.responseMode ??
+      (disableSubscriptions ? "json" : "auto"),
+    disableSubscriptions,
+    surfaceCache: options.protocol?.surfaceCache ?? "auto",
+    onError: options.onError,
+  });
 
   const mcpHandler = createMcpHandler(
     async (mcpContext) => {
@@ -642,19 +682,75 @@ export function createSupabaseMcpInternal<Database = unknown>(
       }
     }
 
-    let response = authInfo
-      ? await mcpHandler.fetch(request, {
-          authInfo,
+    const buildPerRequestServer = async (): Promise<McpServer> => {
+      const instructions = await resolveProfileInstructions(
+        options.instructions,
+        activeProfile,
+        context,
+      );
+      const server = new McpServer(
+        options.server,
+        instructions ? { instructions } : undefined,
+      );
+      const scoped = scopedServer(
+        server,
+        context,
+        lifecycle,
+        resultMiddleware,
+        { disableSubscriptions },
+      );
+      await options.register(
+        applyActiveProfile(scoped, activeProfile),
+        context,
+      );
+      return server;
+    };
+
+    const resident = await residentEngine.tryDispatch({
+      request,
+      envelope,
+      context,
+      activeProfile,
+      authInfo,
+    });
+    let response: Response;
+    if (resident) {
+      response = resident.response;
+    } else if (
+      shouldUseLegacyJsonResponse(request, envelope, {
+        disableSubscriptions,
+        legacy: options.protocol?.legacy ?? "stateless",
+        responseMode: options.protocol?.responseMode,
+      })
+    ) {
+      response = await serveStatelessLegacyJson(
+        buildPerRequestServer,
+        request,
+        {
+          ...(authInfo ? { authInfo } : {}),
           ...(envelope.parsedBody !== undefined
             ? { parsedBody: envelope.parsedBody }
             : {}),
-        })
-      : await mcpHandler.fetch(
-          request,
-          envelope.parsedBody !== undefined
-            ? { parsedBody: envelope.parsedBody }
-            : undefined,
-        );
+          onError(error) {
+            options.onError?.({ error, phase: "mcp" });
+          },
+        },
+      );
+    } else {
+      response = authInfo
+        ? await mcpHandler.fetch(request, {
+            authInfo,
+            ...(envelope.parsedBody !== undefined
+              ? { parsedBody: envelope.parsedBody }
+              : {}),
+          })
+        : await mcpHandler.fetch(
+            request,
+            envelope.parsedBody !== undefined
+              ? { parsedBody: envelope.parsedBody }
+              : undefined,
+          );
+    }
 
     if (
       envelope.method === "initialize" &&
@@ -680,7 +776,8 @@ export function createSupabaseMcpInternal<Database = unknown>(
       sessionIdMode === "stateless" &&
       envelope.era === "legacy" &&
       envelope.method === "initialize" &&
-      (await isSuccessfulJsonRpcResponse(response))
+      (resident?.initializeSucceeded === true ||
+        (!resident && (await isSuccessfulJsonRpcResponse(response))))
     ) {
       response = issueMcpSessionId(
         response,
@@ -691,13 +788,15 @@ export function createSupabaseMcpInternal<Database = unknown>(
 
     if (!envelope.surfaceList || !options.onSurface) return response;
     try {
-      const proof = await createSurfaceProof(
-        response,
-        envelope.surfaceList,
-        options.server,
-        context.authentication,
-        activeProfile?.id,
-      );
+      const proof = resident?.surfaceProof
+        ? await resident.surfaceProof()
+        : await createSurfaceProof(
+            response,
+            envelope.surfaceList,
+            options.server,
+            context.authentication,
+            activeProfile?.id,
+          );
       if (!proof) return response;
       try {
         const pending = options.onSurface(proof);
@@ -921,27 +1020,47 @@ export function createSupabaseMcpInternal<Database = unknown>(
   async function serveMetadata(
     request: Request,
   ): Promise<Response | undefined> {
-    if (!oauthStrategy) return undefined;
     const pathname = new URL(request.url).pathname.replace(/\/+$/, "");
     const protectedPath = resourceMetadataUrl.pathname.replace(/\/+$/, "");
     const authorizationPath = authorizationMetadataMirrorUrl.pathname.replace(
       /\/+$/,
       "",
     );
-    // Supabase's hosted gateway strips `/functions/v1` before forwarding the
-    // request URL to Edge Runtime. Match the canonical external path and the
-    // stable metadata suffix so this also works locally and elsewhere.
+    // Match canonical external paths, RFC 9728/8414 origin-prefixed forms
+    // (`/.well-known/.../<mount>`), and path-suffixed forms so hosted gateways
+    // that strip prefixes and strict OAuth clients both resolve reliably.
     const protectedRoute =
       pathname === protectedPath ||
-      pathname.endsWith("/.well-known/oauth-protected-resource");
+      isWellKnownDiscoveryPath(pathname, OAUTH_PROTECTED_RESOURCE_SEGMENT);
     const authorizationRoute =
       pathname === authorizationPath ||
-      pathname.endsWith("/.well-known/oauth-authorization-server");
+      isWellKnownDiscoveryPath(pathname, OAUTH_AUTHORIZATION_SERVER_SEGMENT);
     if (!protectedRoute && !authorizationRoute) {
       return undefined;
     }
     const preflight = metadataPreflight(request);
     if (preflight) return preflight;
+    if (!oauthStrategy) {
+      if (request.method === "GET" || request.method === "HEAD") {
+        return new Response(
+          request.method === "HEAD"
+            ? null
+            : JSON.stringify({ error: "not_found" }),
+          {
+            status: 404,
+            headers: {
+              "content-type": "application/json",
+              "access-control-allow-origin": "*",
+              "cache-control": "public, max-age=300",
+            },
+          },
+        );
+      }
+      return new Response("Method not allowed", {
+        status: 405,
+        headers: { allow: "GET, HEAD, OPTIONS" },
+      });
+    }
     if (request.method !== "GET") {
       return new Response("Method not allowed", {
         status: 405,
@@ -1060,12 +1179,26 @@ export function createSupabaseMcpInternal<Database = unknown>(
       });
       const traceId = dependencies.randomUUID();
       const runSlot = createRunSlot(Boolean(options.runCorrelation));
+      let cachedPublicSupabase:
+        | SupabaseMcpContext<Database>["supabase"]
+        | undefined;
+      let publicSupabaseInitialized = false;
+      const lazyPublicSupabase =
+        (): SupabaseMcpContext<Database>["supabase"] => {
+          if (!publicSupabaseInitialized) {
+            cachedPublicSupabase = dependencies.createClient(
+              null,
+              options.supabase?.env,
+            );
+            publicSupabaseInitialized = true;
+          }
+          return cachedPublicSupabase!;
+        };
       let context: SupabaseMcpContext<Database>;
       try {
         context = await buildContext(
           {
             request,
-            supabase: dependencies.createClient(null, options.supabase?.env),
             user: null,
             jwtClaims: null,
             principal: null,
@@ -1076,6 +1209,7 @@ export function createSupabaseMcpInternal<Database = unknown>(
           },
           auth.mode === "public" ? (auth.scopes ?? []) : [],
           runSlot,
+          lazyPublicSupabase,
         );
       } catch (error) {
         options.onError?.({
@@ -1197,10 +1331,15 @@ export function createSupabaseMcpInternal<Database = unknown>(
 
   return {
     async fetch(request) {
+      const startedAt = performance.now();
       const { response, cors } = await fetchRequest(request);
+      const timing = formatServerTimingMetric(
+        "chumbo",
+        performance.now() - startedAt,
+      );
       let decorated = responseWithMergedHeaders(
         response,
-        runtimeHeaders,
+        { ...runtimeHeaders, "server-timing": timing },
         options.cors?.exposeHeaders,
       );
       if (cors && options.cors) {

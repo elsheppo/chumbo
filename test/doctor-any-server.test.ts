@@ -6,7 +6,11 @@ import { withOAuthProtectedResource, withSupabase } from "@supabase/server";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { discoverProtectedResource } from "../src/doctor-discovery.js";
 import { runDoctor, type DoctorCheck } from "../src/doctor.js";
+import { textResult } from "../src/results.js";
+import { createSupabaseMcpInternal } from "../src/runtime.js";
+import type { RuntimeDependencies } from "../src/types.js";
 
 const MCP = "https://p.supabase.co/functions/v1/mcp";
 const ISSUER = "https://p.supabase.co/auth/v1";
@@ -1671,5 +1675,116 @@ describe("function name in recovery advice", () => {
       functionNameFromUrl("https://p.supabase.co/functions/v1/notes/x"),
     ).toBe("notes");
     expect(functionNameFromUrl("https://app.example.com/mcp")).toBeUndefined();
+  });
+
+  it("observes 404 (never 405) on OAuth discovery probes against public and static api-key Chumbo servers", async () => {
+    const dummyDeps: RuntimeDependencies<any> = {
+      async verifyToken() {
+        throw new Error("unused");
+      },
+      createClient() {
+        return {} as any;
+      },
+      createAdminClient() {
+        return {} as any;
+      },
+      fetch: globalThis.fetch.bind(globalThis),
+      randomUUID: () => "11111111-2222-4333-8444-555555555555",
+    };
+
+    const publicApp = createSupabaseMcpInternal(
+      {
+        server: { name: "public-doc", version: "1.0.0" },
+        resourceUrl: MCP,
+        auth: { mode: "public" },
+        register(server) {
+          server.registerTool(
+            "ping_docs",
+            {
+              description: "Check public server liveness.",
+              inputSchema: z.object({}),
+              annotations: { readOnlyHint: true },
+            },
+            async () => textResult("ok"),
+          );
+        },
+      },
+      dummyDeps,
+    );
+
+    const observedPublicDiscovery: number[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const req =
+          input instanceof Request ? input : new Request(String(input), init);
+        const res = await publicApp.fetch(req);
+        if (req.url.includes("/.well-known/oauth-")) {
+          observedPublicDiscovery.push(res.status);
+        }
+        return res;
+      }),
+    );
+
+    const publicDiscovery = await discoverProtectedResource(
+      new URL(MCP),
+      undefined,
+    );
+    expect(publicDiscovery.source).toBe("none");
+    expect(publicDiscovery.status).toBe(404);
+    expect(observedPublicDiscovery.length).toBeGreaterThan(0);
+    expect(observedPublicDiscovery.every((code) => code === 404)).toBe(true);
+
+    const publicChecks = await doctor({ auth: "public" });
+    expect(named(publicChecks, "public-tools-list").ok).toBe(true);
+
+    const apiKeyApp = createSupabaseMcpInternal(
+      {
+        server: { name: "apikey-doc", version: "1.0.0" },
+        resourceUrl: MCP,
+        auth: { mode: "api-key", key: "static-key-123" },
+        register(server) {
+          server.registerTool(
+            "ping_secure",
+            {
+              description: "Check authenticated server liveness.",
+              inputSchema: z.object({}),
+              annotations: { readOnlyHint: true },
+            },
+            async () => textResult("ok"),
+          );
+        },
+      },
+      dummyDeps,
+    );
+
+    const observedKeyDiscovery: number[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const req =
+          input instanceof Request ? input : new Request(String(input), init);
+        const res = await apiKeyApp.fetch(req);
+        if (req.url.includes("/.well-known/oauth-")) {
+          observedKeyDiscovery.push(res.status);
+        }
+        return res;
+      }),
+    );
+
+    const keyDiscovery = await discoverProtectedResource(
+      new URL(MCP),
+      undefined,
+    );
+    expect(keyDiscovery.source).toBe("none");
+    expect(keyDiscovery.status).toBe(404);
+    expect(observedKeyDiscovery.length).toBeGreaterThan(0);
+    expect(observedKeyDiscovery.every((code) => code === 404)).toBe(true);
+
+    const keyChecks = await doctor({
+      auth: "api-key",
+      token: "static-key-123",
+    });
+    expect(named(keyChecks, "authenticated-tools-list").ok).toBe(true);
   });
 });

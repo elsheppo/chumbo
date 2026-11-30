@@ -1,5 +1,8 @@
+import http from "node:http";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { defineMcpApp, registerMcpApp } from "../src/mcp-apps.js";
 import { serve, toNodeHandler, type RunningNodeApp } from "../src/node.js";
 import { textResult } from "../src/results.js";
 import { createSupabaseMcpInternal } from "../src/runtime.js";
@@ -8,6 +11,46 @@ import type {
   VerifiedSupabaseIdentity,
 } from "../src/types.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
+
+function rawHttpRequest(
+  url: string,
+  options: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+  } = {},
+): Promise<{
+  readonly status: number;
+  readonly headers: http.IncomingHttpHeaders;
+  readonly rawBody: Buffer;
+}> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method ?? "GET",
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            rawBody: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
 
 const running: RunningNodeApp[] = [];
 
@@ -243,6 +286,141 @@ describe("serving a Chumbo MCP app over node:http", () => {
       result?: { content?: Array<{ text?: string }> };
     };
     expect(body.result?.content?.[0]?.text).toBe("Connected as node-owner.");
+    await app.close();
+  });
+
+  it("negotiates Brotli and Gzip compression with exact Content-Length and Vary on large tools/list and ui:// HTML responses", async () => {
+    const largeHtml = `<!doctype html><html><head><title>View</title></head><body><script id="mcp-app-presentation" type="application/json">__MCP_APP_PRESENTATION__</script>${"<section class='panel'>Dashboard content row</section>".repeat(80)}</body></html>`;
+    const viewApp = defineMcpApp({
+      name: "dashboard-view",
+      uri: "ui://demo/dashboard.html",
+      title: "Dashboard",
+      description: "Interactive dashboard view",
+      html: largeHtml,
+    });
+    const app = createSupabaseMcpInternal(
+      {
+        server: { name: "compressed-host", version: "1.0.0" },
+        resourceUrl: "http://127.0.0.1/mcp",
+        auth: { mode: "public" },
+        cors: { origins: "*" },
+        register(server) {
+          registerMcpApp(server, viewApp);
+          for (let i = 0; i < 8; i++) {
+            server.registerTool(
+              `inspect_resource_${i}`,
+              {
+                title: `Inspect resource ${i}`,
+                description:
+                  "Detailed inspection tool returning structured diagnostics and metadata for the requested record.",
+                inputSchema: z.object({
+                  record_id: z.string().describe("Stable record identifier"),
+                  include_history: z
+                    .boolean()
+                    .optional()
+                    .describe("Include recent history entries"),
+                }),
+              },
+              async () => textResult("ok"),
+            );
+          }
+        },
+      },
+      dependencies(),
+    );
+    const server = await start(app);
+
+    const listBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "list-1",
+      method: "tools/list",
+      params: {},
+    });
+
+    const brList = await rawHttpRequest(`${server.url}/mcp`, {
+      method: "POST",
+      headers: {
+        origin: "https://inspector.example.com",
+        accept: "application/json, text/event-stream",
+        "accept-encoding": "br, gzip",
+        "content-type": "application/json",
+      },
+      body: listBody,
+    });
+    expect(brList.status).toBe(200);
+    expect(brList.headers["content-encoding"]).toBe("br");
+    expect(String(brList.headers.vary).toLowerCase()).toContain(
+      "accept-encoding",
+    );
+    expect(Number(brList.headers["content-length"])).toBe(
+      brList.rawBody.byteLength,
+    );
+    expect(String(brList.headers["server-timing"])).toMatch(
+      /chumbo;dur=\d+\.\d{2}/,
+    );
+    expect(
+      String(brList.headers["access-control-expose-headers"]).toLowerCase(),
+    ).toContain("server-timing");
+    const decodedBr = JSON.parse(
+      brotliDecompressSync(brList.rawBody).toString("utf8"),
+    );
+    expect(decodedBr.result.tools).toHaveLength(8);
+    expect(brList.rawBody.byteLength).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(decodedBr)),
+    );
+
+    const gzipList = await rawHttpRequest(`${server.url}/mcp`, {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "accept-encoding": "gzip",
+        "content-type": "application/json",
+      },
+      body: listBody,
+    });
+    expect(gzipList.status).toBe(200);
+    expect(gzipList.headers["content-encoding"]).toBe("gzip");
+    expect(Number(gzipList.headers["content-length"])).toBe(
+      gzipList.rawBody.byteLength,
+    );
+    const decodedGzip = JSON.parse(
+      gunzipSync(gzipList.rawBody).toString("utf8"),
+    );
+    expect(decodedGzip).toEqual(decodedBr);
+
+    const readRes = await rawHttpRequest(`${server.url}/mcp`, {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "accept-encoding": "br",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "read-1",
+        method: "resources/read",
+        params: { uri: "ui://demo/dashboard.html" },
+      }),
+    });
+    expect(readRes.status).toBe(200);
+    expect(readRes.headers["content-encoding"]).toBe("br");
+    const decodedHtml = JSON.parse(
+      brotliDecompressSync(readRes.rawBody).toString("utf8"),
+    );
+    expect(decodedHtml.result.contents[0].text).toContain("Dashboard content");
+
+    // HEAD responses never carry a body or Content-Encoding.
+    const headRes = await rawHttpRequest(
+      `${server.url}/.well-known/oauth-protected-resource`,
+      {
+        method: "HEAD",
+        headers: { "accept-encoding": "br, gzip" },
+      },
+    );
+    expect(headRes.status).toBe(404);
+    expect(headRes.headers["content-encoding"]).toBeUndefined();
+    expect(headRes.rawBody.byteLength).toBe(0);
+
     await app.close();
   });
 });

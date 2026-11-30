@@ -76,32 +76,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function deepFreeze<Value>(value: Value, seen = new WeakSet<object>()): Value {
-  if (typeof value !== "object" || value === null || seen.has(value)) {
-    return value;
+export const LIVE_CONTEXT_UNWRAP = Symbol.for(
+  "dev.chumbo.mcp.unwrapLiveContext",
+);
+
+export function unwrapLiveContext<Database>(
+  context: SupabaseMcpContext<Database>,
+): SupabaseMcpContext<Database> {
+  if (
+    context &&
+    typeof context === "object" &&
+    LIVE_CONTEXT_UNWRAP in context
+  ) {
+    const unwrap = (
+      context as unknown as {
+        [LIVE_CONTEXT_UNWRAP]?: () => SupabaseMcpContext<Database>;
+      }
+    )[LIVE_CONTEXT_UNWRAP];
+    if (typeof unwrap === "function") return unwrap();
   }
-  seen.add(value);
-  for (const nested of Object.values(value)) deepFreeze(nested, seen);
-  return Object.freeze(value);
+  return context;
 }
 
 export type PartialContextInput<Database = unknown> = Omit<
   SupabaseMcpContext<Database>,
-  "scopes" | "hasScope" | "hasScopes" | "client" | "sessionId" | "run"
+  | "scopes"
+  | "hasScope"
+  | "hasScopes"
+  | "client"
+  | "sessionId"
+  | "run"
+  | "supabase"
 > & {
+  readonly supabase?: SupabaseMcpContext<Database>["supabase"];
   readonly client?: SupabaseMcpContext<Database>["client"];
   readonly sessionId?: string | null;
 };
 
 /**
- * Freeze a `SupabaseMcpContext` with normalized scopes and attach the live
- * `runSlot` getter *after* object spreading so `{ ...value }` never flattens
- * `ctx.run` to a static `null`.
+ * Freeze a `SupabaseMcpContext` with normalized scopes and attach live
+ * `runSlot` / optional lazy `supabase` getters *after* copying properties so
+ * spreading never flattens `ctx.run` or eagerly constructs an unused client.
  */
 export function contextWithScopes<Database = unknown>(
   value: PartialContextInput<Database>,
   scopes: readonly string[],
   runSlot?: RunSlot,
+  lazySupabase?: () => SupabaseMcpContext<Database>["supabase"],
 ): SupabaseMcpContext<Database> {
   const normalized = Object.freeze(normalizedScopes(scopes));
   const set = new Set(normalized);
@@ -117,6 +138,22 @@ export function contextWithScopes<Database = unknown>(
       return required.every((scope) => set.has(scope));
     },
   };
+  if (lazySupabase) {
+    let cachedClient: SupabaseMcpContext<Database>["supabase"] | undefined;
+    let initialized = false;
+    delete target.supabase;
+    Object.defineProperty(target, "supabase", {
+      enumerable: true,
+      configurable: false,
+      get: () => {
+        if (!initialized) {
+          cachedClient = lazySupabase();
+          initialized = true;
+        }
+        return cachedClient;
+      },
+    });
+  }
   if (runSlot) {
     Object.defineProperty(target, "run", {
       enumerable: true,
@@ -129,7 +166,7 @@ export function contextWithScopes<Database = unknown>(
 
 /**
  * Clone a frozen `SupabaseMcpContext` with extra methods (such as `instrument`)
- * while preserving the non-configurable `run` getter descriptor.
+ * while preserving non-configurable `run` and lazy `supabase` getter descriptors.
  */
 export function extendMcpContext<
   Database,
@@ -139,10 +176,23 @@ export function extendMcpContext<
   extra: Extra,
   runSlot?: RunSlot,
 ): SupabaseMcpContext<Database> & Extra {
-  const target: Record<string, unknown> = {
-    ...context,
-    ...extra,
-  };
+  const descriptors = Object.getOwnPropertyDescriptors(context);
+  const target: Record<string, unknown> = {};
+  for (const [key, descriptor] of Object.entries(descriptors)) {
+    if (key === "run" && runSlot) continue;
+    Object.defineProperty(target, key, {
+      ...descriptor,
+      configurable: true,
+    });
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
   if (runSlot) {
     Object.defineProperty(target, "run", {
       enumerable: true,
@@ -300,6 +350,7 @@ export function createResultMiddlewareRunner<Database>(
         return [...args];
       }
 
+      const toolMeta = Object.freeze({ name });
       const wrapped = async function (
         this: unknown,
         ...callbackArgs: unknown[]
@@ -313,19 +364,26 @@ export function createResultMiddlewareRunner<Database>(
           return original;
         }
 
-        let snapshot: CallToolResult;
-        try {
-          snapshot = deepFreeze(structuredClone(original));
-        } catch (error) {
-          reportFailure(error, context.traceId);
-          return original;
-        }
+        const liveContext = unwrapLiveContext(context);
+        const frozenContent = Object.freeze([...original.content]);
+        const frozenStructured = isRecord(original.structuredContent)
+          ? Object.freeze({ ...original.structuredContent })
+          : Array.isArray(original.structuredContent)
+            ? Object.freeze([...original.structuredContent])
+            : original.structuredContent;
+        const snapshot = Object.freeze({
+          ...original,
+          content: frozenContent,
+          ...(original.structuredContent !== undefined
+            ? { structuredContent: frozenStructured }
+            : {}),
+        }) as CallToolResult;
 
         let composition: ResultContentComposition = {};
         let composed = original;
         const input = Object.freeze({
-          context,
-          tool: Object.freeze({ name }),
+          context: liveContext,
+          tool: toolMeta,
           result: snapshot,
         });
         for (const middleware of configured) {
@@ -347,7 +405,7 @@ export function createResultMiddlewareRunner<Database>(
             composed = composeResultContent(original, candidate);
             composition = candidate;
           } catch (error) {
-            reportFailure(error, context.traceId);
+            reportFailure(error, liveContext.traceId);
           }
         }
         return composed;
@@ -475,41 +533,42 @@ export function createLifecycleEmitter<Database>(
         return [...args];
       }
 
-      const authentication = Object.freeze({ ...context.authentication });
-      const principal = context.principal
-        ? Object.freeze({
-            subject: context.principal.subject,
-            ...(context.principal.clientId
-              ? { clientId: context.principal.clientId }
-              : {}),
-            authentication: Object.freeze({
-              ...context.principal.authentication,
-            }),
-          })
-        : null;
       const capability = Object.freeze({
         kind,
         name,
         ...(canonicalName && canonicalName !== name ? { canonicalName } : {}),
       });
-      const common = {
-        traceId: context.traceId,
-        server,
-        capability,
-        principal,
-        authentication,
-      };
 
       const internals = getRunCorrelationInternals(options.runCorrelation);
-      const runSlot = runSlotForContext?.(context);
 
       const wrapped = async function (
         this: unknown,
         ...callbackArgs: unknown[]
       ): Promise<unknown> {
+        const liveContext = unwrapLiveContext(context);
+        const authentication = Object.freeze({ ...liveContext.authentication });
+        const principal = liveContext.principal
+          ? Object.freeze({
+              subject: liveContext.principal.subject,
+              ...(liveContext.principal.clientId
+                ? { clientId: liveContext.principal.clientId }
+                : {}),
+              authentication: Object.freeze({
+                ...liveContext.principal.authentication,
+              }),
+            })
+          : null;
+        const common = {
+          traceId: liveContext.traceId,
+          server,
+          capability,
+          principal,
+          authentication,
+        };
+        const runSlot = runSlotForContext?.(liveContext);
         const serverContext = callbackArgs.at(-1) as ServerContext;
         const initialRun = options.runCorrelation
-          ? await options.runCorrelation.resolve(context, {
+          ? await options.runCorrelation.resolve(liveContext, {
               serverContext,
               ...(kind === "tool" && callbackArgs.length > 1
                 ? { toolArguments: callbackArgs[0] }
@@ -546,7 +605,8 @@ export function createLifecycleEmitter<Database>(
           if (!options.runCorrelation) {
             return { ...common, schemaVersion: 1 as const };
           }
-          const finalRun = initialRun ?? internals?.mintedFor(context) ?? null;
+          const finalRun =
+            initialRun ?? internals?.mintedFor(liveContext) ?? null;
           return {
             ...common,
             schemaVersion: 2 as const,
@@ -772,14 +832,13 @@ export function instrumentMcpServer<Database>(
   return wrapped;
 }
 
-export async function createSurfaceProof(
-  response: Response,
+export async function createSurfaceProofFromTools(
+  tools: readonly unknown[],
   request: SurfaceListRequest,
   server: Implementation,
   authentication: SupabaseMcpAuthentication,
   profile?: string,
 ): Promise<SupabaseMcpSurfaceProof | null> {
-  if (!response.ok) return null;
   if (
     !boundedUtf8(server.name, SURFACE_CANONICAL_LIMITS.maxServerNameBytes) ||
     !server.name ||
@@ -796,17 +855,7 @@ export async function createSurfaceProof(
   ) {
     return null;
   }
-  const body = await boundedBodyText(response, MAX_SURFACE_RESPONSE_BYTES);
-  if (!body) return null;
-  const payload = jsonRpcPayloadFromResponseText(body.text);
-  if (!isRecord(payload) || payload.jsonrpc !== "2.0" || "error" in payload) {
-    return null;
-  }
-  const result = isRecord(payload.result) ? payload.result : undefined;
-  if (!result || !Array.isArray(result.tools) || result.nextCursor != null) {
-    return null;
-  }
-  const computed = await computeCanonicalSurfaceDigest(result.tools);
+  const computed = await computeCanonicalSurfaceDigest(tools);
   if (!computed) return null;
   const proof: SupabaseMcpSurfaceProof = {
     schemaVersion: 1,
@@ -830,6 +879,33 @@ export async function createSurfaceProof(
     return null;
   }
   return Object.freeze(proof);
+}
+
+export async function createSurfaceProof(
+  response: Response,
+  request: SurfaceListRequest,
+  server: Implementation,
+  authentication: SupabaseMcpAuthentication,
+  profile?: string,
+): Promise<SupabaseMcpSurfaceProof | null> {
+  if (!response.ok) return null;
+  const body = await boundedBodyText(response, MAX_SURFACE_RESPONSE_BYTES);
+  if (!body) return null;
+  const payload = jsonRpcPayloadFromResponseText(body.text);
+  if (!isRecord(payload) || payload.jsonrpc !== "2.0" || "error" in payload) {
+    return null;
+  }
+  const result = isRecord(payload.result) ? payload.result : undefined;
+  if (!result || !Array.isArray(result.tools) || result.nextCursor != null) {
+    return null;
+  }
+  return createSurfaceProofFromTools(
+    result.tools,
+    request,
+    server,
+    authentication,
+    profile,
+  );
 }
 
 export interface ResolvedActiveProfile<Database = unknown> {
@@ -918,6 +994,15 @@ export function applyActiveProfile<Database = unknown>(
   );
 }
 
+export function formatServerTimingMetric(
+  name: string,
+  durationMs: number,
+): string {
+  const bounded =
+    Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  return `${name};dur=${bounded.toFixed(2)}`;
+}
+
 export function responseWithMergedHeaders(
   response: Response,
   values: Readonly<Record<string, string>>,
@@ -925,7 +1010,8 @@ export function responseWithMergedHeaders(
 ): Response {
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(values)) {
-    if (name.toLowerCase() === "access-control-expose-headers") {
+    const lower = name.toLowerCase();
+    if (lower === "access-control-expose-headers") {
       headers.set(
         "access-control-expose-headers",
         mergeExposedHeaders(headers.get("access-control-expose-headers"), [
@@ -933,6 +1019,11 @@ export function responseWithMergedHeaders(
           ...extraExposeHeaders,
         ]),
       );
+      continue;
+    }
+    if (lower === "server-timing") {
+      const existing = headers.get("server-timing");
+      headers.set("server-timing", existing ? `${existing}, ${value}` : value);
       continue;
     }
     headers.set(name, value);

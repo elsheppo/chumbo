@@ -654,6 +654,32 @@ export function scriptSafeJson(value: unknown): string {
     .replace(/\u2029/gu, "\\u2029");
 }
 
+function injectSerializedPresentation(
+  html: string,
+  serializedPresentation: string,
+  mode: "placeholder" | "auto",
+): string {
+  const first = html.indexOf(MCP_APP_PRESENTATION_PLACEHOLDER);
+  if (first === -1) {
+    if (mode === "auto") return html;
+    throw new McpAppPresentationError(
+      "presentation_placeholder_invalid",
+      "MCP App HTML is missing __MCP_APP_PRESENTATION__ placeholder",
+    );
+  }
+  if (html.indexOf(MCP_APP_PRESENTATION_PLACEHOLDER, first + 1) !== -1) {
+    throw new McpAppPresentationError(
+      "presentation_placeholder_invalid",
+      "MCP App HTML contains multiple __MCP_APP_PRESENTATION__ placeholders",
+    );
+  }
+  return (
+    html.slice(0, first) +
+    serializedPresentation +
+    html.slice(first + MCP_APP_PRESENTATION_PLACEHOLDER.length)
+  );
+}
+
 /**
  * Inject `presentation` into a compiled single-file View HTML string.
  *
@@ -1072,6 +1098,18 @@ export function registerMcpApp(
 
   const injectMode = options.injectPresentation ?? "auto";
   const rawMetaRecord = resourceMeta as unknown as Record<string, unknown>;
+  const serializedPresentation =
+    injectMode === "none" ? "" : scriptSafeJson(presentation);
+  const prebakedStaticHtml =
+    typeof app.html === "string"
+      ? injectMode === "none"
+        ? app.html
+        : injectSerializedPresentation(
+            app.html,
+            serializedPresentation,
+            injectMode,
+          )
+      : undefined;
 
   const resourceTarget = scopedServerTarget(server, appScopes);
   const resource = resourceTarget.registerResource(
@@ -1084,14 +1122,22 @@ export function registerMcpApp(
       _meta: rawMetaRecord,
     },
     async (uri: URL) => {
-      const rawHtml =
-        typeof app.html === "function"
-          ? await app.html({ uri, presentation })
-          : app.html;
-      const text =
-        injectMode === "none"
-          ? rawHtml
-          : injectAppPresentation(rawHtml, presentation, { mode: injectMode });
+      let text: string;
+      if (prebakedStaticHtml !== undefined) {
+        text = prebakedStaticHtml;
+      } else {
+        const rawHtml = await (
+          app.html as (context: McpAppReadContext) => string | Promise<string>
+        )({ uri, presentation });
+        text =
+          injectMode === "none"
+            ? rawHtml
+            : injectSerializedPresentation(
+                rawHtml,
+                serializedPresentation,
+                injectMode,
+              );
+      }
       return {
         contents: [
           {

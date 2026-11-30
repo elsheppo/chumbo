@@ -228,7 +228,7 @@ describe("surface proofs", () => {
     digest.mockRestore();
   });
 
-  it("derives the same bounded proof from a successful legacy SSE discovery", async () => {
+  it("derives the same bounded proof from legacy JSON and explicit legacy SSE discovery", async () => {
     const proofs: SupabaseMcpSurfaceProof[] = [];
     const app = createSupabaseMcpInternal(
       {
@@ -247,11 +247,33 @@ describe("surface proofs", () => {
       dependencies(),
     );
 
-    const response = await app.fetch(legacyRequest("tools/list"));
+    const jsonResponse = await app.fetch(legacyRequest("tools/list"));
+    expect(jsonResponse.status).toBe(200);
+    expect(jsonResponse.headers.get("content-type")).toContain(
+      "application/json",
+    );
 
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-type")).toContain("text/event-stream");
-    expect(proofs).toHaveLength(1);
+    const sseRequest = new Request(RESOURCE_URL, {
+      method: "POST",
+      headers: {
+        accept: "text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "legacy-request-id-secret",
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    const sseResponse = await app.fetch(sseRequest);
+    expect(sseResponse.status).toBe(200);
+    expect(sseResponse.headers.get("content-type")).toContain(
+      "text/event-stream",
+    );
+
+    expect(proofs).toHaveLength(2);
+    expect(proofs[0]?.contentDigest).toBe(proofs[1]?.contentDigest);
     expect(proofs[0]?.tools).toMatchObject([
       { name: "ping", inputSchema: { type: "object" } },
     ]);

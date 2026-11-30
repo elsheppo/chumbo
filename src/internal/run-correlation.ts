@@ -677,10 +677,31 @@ export function createRunCorrelationInternal<Database = unknown>(
   const mintedByContext = new WeakMap<object, SupabaseMcpRunFact>();
   const metaByServerContext = new WeakMap<object, RunResolutionMetadata>();
 
+  const LIVE_CONTEXT_UNWRAP = Symbol.for("dev.chumbo.mcp.unwrapLiveContext");
+
+  function unwrapContextIdentity<Database>(
+    context: SupabaseMcpContext<Database>,
+  ): SupabaseMcpContext<Database> {
+    if (
+      context &&
+      typeof context === "object" &&
+      LIVE_CONTEXT_UNWRAP in context
+    ) {
+      const unwrap = (
+        context as unknown as {
+          [LIVE_CONTEXT_UNWRAP]?: () => SupabaseMcpContext<Database>;
+        }
+      )[LIVE_CONTEXT_UNWRAP];
+      if (typeof unwrap === "function") return unwrap();
+    }
+    return context;
+  }
+
   const scopeFor = async (
     context: SupabaseMcpContext<Database>,
   ): Promise<SupabaseMcpRunScope> => {
-    const scope = await scopeResolver(context);
+    const live = unwrapContextIdentity(context);
+    const scope = await scopeResolver(live);
     validateScope(scope);
     return scope;
   };
@@ -690,8 +711,9 @@ export function createRunCorrelationInternal<Database = unknown>(
     mintOptions: { readonly ttlSeconds?: number } = {},
     recordOnContext = true,
   ): Promise<MintedRun> => {
+    const live = unwrapContextIdentity(context);
     const now = dependencies.now();
-    const scope = await scopeFor(context);
+    const scope = await scopeFor(live);
     const handle = await mintRunHandle({
       scope,
       key: currentKey,
@@ -709,8 +731,8 @@ export function createRunCorrelationInternal<Database = unknown>(
         maxTtlSeconds,
       }),
     );
-    if (recordOnContext && context && typeof context === "object") {
-      mintedByContext.set(context, run);
+    if (recordOnContext && live && typeof live === "object") {
+      mintedByContext.set(live, run);
     }
     return Object.freeze({ handle, run });
   };
@@ -725,8 +747,9 @@ export function createRunCorrelationInternal<Database = unknown>(
   const internals: RunCorrelationInternals<Database> = Object.freeze({
     ...(sessionHeaderName ? { sessionHeaderName } : {}),
     mintedFor(context: SupabaseMcpContext<Database>) {
-      return context && typeof context === "object"
-        ? (mintedByContext.get(context) ?? null)
+      const live = unwrapContextIdentity(context);
+      return live && typeof live === "object"
+        ? (mintedByContext.get(live) ?? null)
         : null;
     },
     resolutionMeta(serverContext: object) {
