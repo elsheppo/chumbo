@@ -29,14 +29,24 @@ import {
   createRunSlot,
   createSurfaceProof,
   extendMcpContext,
+  formatServerTimingMetric,
   instrumentMcpServer,
   normalizeError,
   resolveActiveProfile,
   resolveProfileInstructions,
   responseWithMergedHeaders,
+  type LifecycleEmitter,
   type ResolvedActiveProfile,
+  type ResultMiddlewareRunner,
   type RunSlot,
 } from "./internal/mcp-engine.js";
+import {
+  createResidentSurfaceEngine,
+  serveStatelessLegacyJson,
+  shouldUseLegacyJsonResponse,
+  type ResidentDispatchOutcome,
+  type ResidentSurfaceEngine,
+} from "./internal/resident-surface.js";
 import { getRunCorrelationInternals } from "./internal/run-correlation.js";
 import { issueMcpSessionId, mcpSessionId } from "./session-state.js";
 import {
@@ -49,6 +59,7 @@ import {
   decorateMcpCorsResponse,
   inspectInboundMcpEnvelope,
   isSuccessfulJsonRpcResponse,
+  type InboundMcpEnvelope,
 } from "./transport.js";
 import type {
   McpCorsOptions,
@@ -422,6 +433,7 @@ const rawWithChumbo = defineMiddleware<
     };
 
     return async function* (req, upstream) {
+      const startedAt = performance.now();
       const fullUpstream = upstream as ChumboUpstreamSupabaseContext<any>;
       const traceId = globalThis.crypto.randomUUID();
       const resourceMetadataUrl =
@@ -451,7 +463,17 @@ const rawWithChumbo = defineMiddleware<
         response: Response,
         extraExpose: readonly string[] = [],
       ): Response =>
-        responseWithMergedHeaders(response, runtimeHeaders, extraExpose);
+        responseWithMergedHeaders(
+          response,
+          {
+            ...runtimeHeaders,
+            "server-timing": formatServerTimingMetric(
+              "chumbo",
+              performance.now() - startedAt,
+            ),
+          },
+          extraExpose,
+        );
 
       if (stateFactory && fullUpstream.authMode === "none") {
         options.onError?.({
@@ -626,11 +648,16 @@ const rawWithChumbo = defineMiddleware<
       );
       runSlotByContext.set(pipelineContext, runSlot);
       runSlotByContext.set(coreContext, runSlot);
-      if (activeProfile) {
-        activeProfileByPipelineContext.set(pipelineContext, activeProfile);
-      }
+      pipelineInternalsByContext.set(pipelineContext, {
+        activeProfile,
+        envelope,
+        lifecycle,
+        resultMiddleware,
+        disableSubscriptions,
+      });
 
       let response: Response = yield { chumbo: pipelineContext };
+      const residentOutcome = residentOutcomeByResponse.get(response);
       const extraExpose: string[] = [];
 
       if (
@@ -662,20 +689,23 @@ const rawWithChumbo = defineMiddleware<
         sessionIdMode === "stateless" &&
         envelope.era === "legacy" &&
         envelope.method === "initialize" &&
-        (await isSuccessfulJsonRpcResponse(response))
+        (residentOutcome?.initializeSucceeded === true ||
+          (!residentOutcome && (await isSuccessfulJsonRpcResponse(response))))
       ) {
         response = issueMcpSessionId(response, client.supports);
       }
 
       if (envelope.surfaceList && options.onSurface) {
         try {
-          const proof = await createSurfaceProof(
-            response,
-            envelope.surfaceList,
-            options.server,
-            authentication,
-            activeProfile?.id,
-          );
+          const proof = residentOutcome?.surfaceProof
+            ? await residentOutcome.surfaceProof()
+            : await createSurfaceProof(
+                response,
+                envelope.surfaceList,
+                options.server,
+                authentication,
+                activeProfile?.id,
+              );
           if (proof) {
             try {
               const pending = options.onSurface(proof);
@@ -737,6 +767,7 @@ export interface ChumboMcpHandlerOptions<Database = unknown> {
     readonly legacy?: "stateless" | "reject";
     readonly responseMode?: "auto" | "json" | "sse";
     readonly subscriptions?: "disabled" | "in-memory" | ServerEventBus;
+    readonly surfaceCache?: "auto" | "per-request";
   };
   onError?(event: SupabaseMcpErrorEvent): void;
   register(
@@ -746,9 +777,20 @@ export interface ChumboMcpHandlerOptions<Database = unknown> {
 }
 
 const PIPELINE_CONTEXT_EXTRA_KEY = "chumboPipelineContext";
-const activeProfileByPipelineContext = new WeakMap<
+interface PipelineInternals {
+  readonly activeProfile?: ResolvedActiveProfile<any>;
+  readonly envelope: InboundMcpEnvelope;
+  readonly lifecycle?: LifecycleEmitter<any>;
+  readonly resultMiddleware?: ResultMiddlewareRunner<any>;
+  readonly disableSubscriptions: boolean;
+}
+const pipelineInternalsByContext = new WeakMap<
   SupabaseMcpPipelineContext<any>,
-  ResolvedActiveProfile<any>
+  PipelineInternals
+>();
+const residentOutcomeByResponse = new WeakMap<
+  Response,
+  ResidentDispatchOutcome
 >();
 
 /**
@@ -763,10 +805,18 @@ export function chumboMcpHandler<Database = unknown>(
   ctx: { readonly chumbo: SupabaseMcpPipelineContext<Database> },
 ) => Promise<Response> {
   const subscriptions = options.protocol?.subscriptions ?? "disabled";
+  const disableSubscriptions = subscriptions === "disabled";
   const bus =
     subscriptions !== "disabled" && subscriptions !== "in-memory"
       ? subscriptions
       : undefined;
+
+  let residentEngine:
+    | ResidentSurfaceEngine<Database, SupabaseMcpPipelineContext<Database>>
+    | undefined;
+  let boundLifecycle: LifecycleEmitter<any> | undefined;
+  let boundResultMiddleware: ResultMiddlewareRunner<any> | undefined;
+  let residentInitialized = false;
 
   const handler = createMcpHandler(
     async (mcpContext) => {
@@ -778,7 +828,8 @@ export function chumboMcpHandler<Database = unknown>(
           "chumboMcpHandler requires withChumbo(...) upstream in the pipeline.",
         );
       }
-      const activeProfile = activeProfileByPipelineContext.get(chumbo);
+      const activeProfile =
+        pipelineInternalsByContext.get(chumbo)?.activeProfile;
       const instructions = await resolveProfileInstructions<
         Database,
         SupabaseMcpPipelineContext<Database>
@@ -794,7 +845,7 @@ export function chumboMcpHandler<Database = unknown>(
     {
       legacy: options.protocol?.legacy ?? "stateless",
       responseMode: options.protocol?.responseMode ?? "auto",
-      ...(subscriptions === "disabled"
+      ...(disableSubscriptions
         ? { maxSubscriptions: 0, keepAliveMs: 0 }
         : bus
           ? { bus }
@@ -805,13 +856,96 @@ export function chumboMcpHandler<Database = unknown>(
     },
   );
 
-  return async (req, ctx) =>
-    handler.fetch(req, {
-      authInfo: {
-        token: "",
-        clientId: ctx.chumbo.clientId ?? ctx.chumbo.subject ?? "anonymous",
-        scopes: [...ctx.chumbo.scopes],
-        extra: { [PIPELINE_CONTEXT_EXTRA_KEY]: ctx.chumbo },
-      },
+  return async (req, ctx) => {
+    const authInfo = {
+      token: "",
+      clientId: ctx.chumbo.clientId ?? ctx.chumbo.subject ?? "anonymous",
+      scopes: [...ctx.chumbo.scopes],
+      extra: { [PIPELINE_CONTEXT_EXTRA_KEY]: ctx.chumbo },
+    };
+    const internals = pipelineInternalsByContext.get(ctx.chumbo);
+    if (
+      internals &&
+      disableSubscriptions &&
+      internals.disableSubscriptions &&
+      options.protocol?.surfaceCache !== "per-request"
+    ) {
+      if (
+        !residentInitialized ||
+        boundLifecycle !== internals.lifecycle ||
+        boundResultMiddleware !== internals.resultMiddleware
+      ) {
+        boundLifecycle = internals.lifecycle;
+        boundResultMiddleware = internals.resultMiddleware;
+        residentInitialized = true;
+        residentEngine = createResidentSurfaceEngine<
+          Database,
+          SupabaseMcpPipelineContext<Database>
+        >({
+          server: options.server,
+          instructions: options.instructions,
+          register: options.register,
+          lifecycle: internals.lifecycle,
+          resultMiddleware: internals.resultMiddleware,
+          legacy: options.protocol?.legacy ?? "stateless",
+          responseMode: options.protocol?.responseMode ?? "json",
+          disableSubscriptions: true,
+          surfaceCache: options.protocol?.surfaceCache ?? "auto",
+          onError: options.onError,
+        });
+      }
+      const outcome = await residentEngine?.tryDispatch({
+        request: req,
+        envelope: internals.envelope,
+        context: ctx.chumbo,
+        activeProfile: internals.activeProfile,
+        authInfo,
+      });
+      if (outcome) {
+        residentOutcomeByResponse.set(outcome.response, outcome);
+        return outcome.response;
+      }
+    }
+    if (
+      internals &&
+      shouldUseLegacyJsonResponse(req, internals.envelope, {
+        disableSubscriptions:
+          disableSubscriptions && internals.disableSubscriptions,
+        legacy: options.protocol?.legacy ?? "stateless",
+        responseMode: options.protocol?.responseMode,
+      })
+    ) {
+      return serveStatelessLegacyJson(
+        async () => {
+          const instructions = await resolveProfileInstructions<
+            Database,
+            SupabaseMcpPipelineContext<Database>
+          >(options.instructions, internals.activeProfile, ctx.chumbo);
+          const rawServer = new McpServer(
+            options.server,
+            instructions ? { instructions } : undefined,
+          );
+          const instrumented = ctx.chumbo.instrument(rawServer);
+          await options.register(instrumented, ctx.chumbo);
+          return rawServer;
+        },
+        req,
+        {
+          authInfo,
+          ...(internals.envelope.parsedBody !== undefined
+            ? { parsedBody: internals.envelope.parsedBody }
+            : {}),
+          onError(error) {
+            options.onError?.({ error, phase: "mcp" });
+          },
+        },
+      );
+    }
+    return handler.fetch(req, {
+      authInfo,
+      ...(internals?.envelope.parsedBody !== undefined
+        ? { parsedBody: internals.envelope.parsedBody }
+        : {}),
     });
+  };
 }

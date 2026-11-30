@@ -44,6 +44,7 @@ export default defineConfig({
   target: "es2022",
   platform: "neutral",
   external: [
+    "node:async_hooks",
     "node:child_process",
     "node:crypto",
     "node:events",

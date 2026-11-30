@@ -740,6 +740,14 @@ export interface CreateSupabaseMcpOptions<Database = unknown> {
     responseMode?: "auto" | "json" | "sse";
     subscriptions?: McpTransportArmorOptions["subscriptions"];
     sessionId?: McpTransportArmorOptions["sessionId"];
+    /**
+     * Reuse compiled capability surfaces across stateless requests keyed by
+     * `(profile, scopes)` when `register` is context-invariant. Defaults to
+     * `"auto"` (automatically falls back to per-request registration whenever
+     * `register` reads request-varying fields from `context`). Set
+     * `"per-request"` to always run `register` on every request.
+     */
+    surfaceCache?: "auto" | "per-request";
   };
   /**
    * Receive redacted lifecycle facts in an application-owned sink. Returned

@@ -287,6 +287,94 @@ describe("OAuth resource server", () => {
     });
   });
 
+  it("returns 404 Not Found (never 405) on OAuth discovery paths when auth mode is public or static api-key", async () => {
+    const publicApp = createSupabaseMcpInternal(
+      {
+        server: { name: "public-discovery", version: "1.0.0" },
+        resourceUrl: RESOURCE_URL,
+        auth: { mode: "public" },
+        register() {},
+      },
+      dependencies(),
+    );
+    const apiKeyApp = createSupabaseMcpInternal(
+      {
+        server: { name: "apikey-discovery", version: "1.0.0" },
+        resourceUrl: RESOURCE_URL,
+        auth: { mode: "api-key", key: "secret-key" },
+        register() {},
+      },
+      dependencies(),
+    );
+
+    const discoveryUrls = [
+      "https://project.supabase.co/.well-known/oauth-protected-resource",
+      "https://project.supabase.co/.well-known/oauth-protected-resource/functions/v1/mcp",
+      `${RESOURCE_URL}/.well-known/oauth-protected-resource`,
+      "https://project.supabase.co/.well-known/oauth-authorization-server",
+      "https://project.supabase.co/.well-known/oauth-authorization-server/auth/v1",
+      `${RESOURCE_URL}/.well-known/oauth-authorization-server`,
+    ];
+
+    for (const app of [publicApp, apiKeyApp]) {
+      for (const url of discoveryUrls) {
+        const getRes = await app.fetch(new Request(url, { method: "GET" }));
+        expect(getRes.status, url).toBe(404);
+        expect(getRes.headers.get("access-control-allow-origin")).toBe("*");
+        expect(getRes.headers.get("cache-control")).toBe("public, max-age=300");
+
+        const headRes = await app.fetch(new Request(url, { method: "HEAD" }));
+        expect(headRes.status, `HEAD ${url}`).toBe(404);
+        expect(await headRes.text()).toBe("");
+
+        const optRes = await app.fetch(new Request(url, { method: "OPTIONS" }));
+        expect(optRes.status, `OPTIONS ${url}`).toBe(204);
+        expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
+      }
+    }
+  });
+
+  it("emits Server-Timing and exposes server-timing in CORS headers", async () => {
+    const app = createSupabaseMcpInternal(
+      {
+        server: { name: "timed", version: "1.0.0" },
+        resourceUrl: RESOURCE_URL,
+        auth: { mode: "public" },
+        cors: { origins: "*" },
+        register(server) {
+          server.registerTool("ping", { inputSchema: z.object({}) }, async () =>
+            structuredResult({ pong: true }),
+          );
+        },
+      },
+      dependencies(),
+    );
+
+    const res = await app.fetch(
+      new Request(RESOURCE_URL, {
+        method: "POST",
+        headers: {
+          origin: "https://inspector.example.com",
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "t-1",
+          method: "tools/list",
+          params: {},
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const serverTiming = res.headers.get("server-timing");
+    expect(serverTiming).toMatch(/chumbo;dur=\d+\.\d{2}/);
+    const exposed =
+      res.headers.get("access-control-expose-headers")?.toLowerCase() ?? "";
+    expect(exposed).toContain("server-timing");
+  });
+
   it("redacts token verification failures into an OAuth challenge", async () => {
     const app = createSupabaseMcpInternal(
       {
@@ -1315,13 +1403,37 @@ describe("protocol eras and malformed requests", () => {
     );
 
     const response = await app.fetch(legacyRequest("tools/list"));
-    const payload = (await response.text())
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    const body = (await response.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    expect(body.result.tools[0]?.name).toBe("ping");
+
+    // Clients requesting SSE exclusively (without application/json) still receive SSE framing.
+    const sseOnlyRequest = new Request(RESOURCE_URL, {
+      method: "POST",
+      headers: {
+        accept: "text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "sse-1",
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    const sseResponse = await app.fetch(sseOnlyRequest);
+    expect(sseResponse.status).toBe(200);
+    expect(sseResponse.headers.get("content-type")).toContain(
+      "text/event-stream",
+    );
+    const ssePayload = (await sseResponse.text())
       .split("\n")
       .find((line) => line.startsWith("data: "))
       ?.slice("data: ".length);
-    const body = payload ? JSON.parse(payload) : null;
-    expect(response.status, JSON.stringify(body)).toBe(200);
-    expect(body.result.tools[0].name).toBe("ping");
+    expect(JSON.parse(ssePayload ?? "{}").result.tools[0].name).toBe("ping");
   });
 
   it("does not silently downgrade a malformed modern request", async () => {
@@ -1356,12 +1468,12 @@ describe("server instructions", () => {
         clientInfo: { name: "instructions-test", version: "1.0.0" },
       }),
     );
-    const payload = (await response.text())
-      .split("\n")
-      .find((line) => line.startsWith("data: "))
-      ?.slice("data: ".length);
     expect(response.status).toBe(200);
-    return payload ? JSON.parse(payload).result : null;
+    expect(response.headers.get("content-type")).toContain("application/json");
+    const body = (await response.json()) as {
+      result: { instructions?: string };
+    };
+    return body.result;
   }
 
   it("returns static instructions from initialize", async () => {

@@ -22,6 +22,7 @@ export const DEFAULT_MCP_EXPOSE_HEADERS = Object.freeze([
   "www-authenticate",
   "mcp-session-id",
   "mcp-protocol-version",
+  "server-timing",
   "x-chumbo-version",
   "x-chumbo-auth-mode",
   "x-chumbo-auth-strategy",
