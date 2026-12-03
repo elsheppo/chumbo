@@ -324,6 +324,9 @@ with them. Besides initialization and tool discovery, it catches:
   (advisory).
 - **`tool-surface`:** missing or short descriptions, missing `readOnlyHint`,
   undescribed inputs, and results over 16 KiB (advisory).
+- **`context-budget`:** deterministic estimate of the cold-start token footprint
+  advertised by `tools/list`, so oversized catalogs are caught before they crowd
+  agent context windows (advisory).
 
 Checks that only apply to a Chumbo runtime are left out for other servers. An
 endpoint that never asks for sign-in is probed as an open MCP server, so a page
@@ -414,9 +417,17 @@ instead.
 
 - **Supabase-native authority.** Auth, RLS, Postgres, Storage, and Edge
   Functions remain authoritative.
-- **Request isolation.** Every request receives a new MCP server, normalized
-  principal, and Supabase client. Caller identity never lives in shared mutable
-  module state.
+- **Request isolation and compiled stateless surfaces.** Every request receives
+  an isolated normalized principal and Supabase client – caller identity never
+  lives in shared mutable module state. On stateless endpoints, Chumbo compiles
+  and caches capability surfaces per `(profile, scopes)` slice while isolating
+  per-request caller context through `AsyncLocalStorage` (automatically falling
+  back to per-request registration when `register` reads request-varying context,
+  with `protocol.surfaceCache: "per-request"` as an explicit opt-out). Stateless
+  endpoints default to compact `application/json` responses when clients accept
+  JSON, return `404 Not Found` (and `204` on CORS preflight) on
+  `/.well-known/oauth-*` probes when OAuth is unconfigured, and emit
+  `Server-Timing: chumbo;dur=<ms>` metrics.
 - **Deliberate authentication.** Supabase users receive an RLS-aware client.
   Application keys retain their application-owned subject and scopes.
 - **Rotation-safe verification.** Supabase-token OAuth and bearer requests use
@@ -669,7 +680,7 @@ Chumbo keeps Edge Function runtimes lightweight by separating server, client, te
 - `chumbo/connect` — zero-dependency, auth-mode-aware connection descriptors (`describeAgentConnections`, `renderConnectMarkdown`) for Claude, ChatGPT, Claude Code, Cursor, and project CLIs.
 - `chumbo/cli-host` & `chumbo/cli-package` — project-branded CLI runtime (OAuth PKCE keychain, headless `<BINARY>_TOKEN` / `--token-stdin`, HMAC-partitioned discovery cache, `<binary> skill`, `<binary> completions`) and manifest-backed safe-update package planning.
 - `chumbo/insights` — payload-free self-hosted telemetry sinks and run timeline helpers.
-- `chumbo/node` — standalone Node HTTP server adapter (`toNodeHandler`, `serve`).
+- `chumbo/node` — standalone Node HTTP server adapter (`toNodeHandler`, `serve`) with automatic Brotli/Gzip wire compression (`>= 1024` bytes, configurable via `compression`), single-buffer writes, and progressive SSE streaming.
 
 Local developer CLI commands support `--plan`, `--yes`, and `--json` for non-interactive automation:
 

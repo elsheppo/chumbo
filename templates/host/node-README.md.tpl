@@ -2,7 +2,9 @@
 
 This directory is a standalone Node MCP server built on the Chumbo runtime,
 served through `chumbo/node`. It suits Cloud Run, Fly, Railway, or any
-container platform: the server listens on `PORT` (default 8080) and serves
+container platform: the server listens on `PORT` (default 8080), negotiates
+Brotli/Gzip wire compression (`>= 1024` bytes, configurable via `compression` on
+`serve`), emits `Server-Timing: chumbo;dur=<ms>`, and serves
 `/{{FUNCTION_NAME}}` plus the `/.well-known/...` suffixes MCP clients use for
 OAuth discovery.
 {{ACCESS_DESCRIPTION}}

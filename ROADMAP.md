@@ -5,9 +5,67 @@ a compatibility promise. A roadmap item ships only after a real application
 proves the abstraction and the public package, living reference, and hosted
 verification agree.
 
+## 0.16.0: compiled stateless surfaces and wire efficiency
+
+- **Status:** Shipped on 2026-11-29
+- **Motivating cases:** Stateless MCP servers handling repeated discovery and
+  tool calls should not recompile Zod schemas, re-serialize static payloads, or
+  emit verbose SSE framing on every request, nor should non-OAuth servers
+  confuse clients with `405` on OAuth discovery probes.
+- **Outcome:** Resident compiled capability surfaces across `createSupabaseMcp`
+  and `chumboMcpHandler` cache compiled schemas, pre-serialized discovery
+  payloads, and memoized `onSurface` proofs per `(profile, scopes)` slice while
+  isolating per-request caller context via `AsyncLocalStorage` (with automatic
+  per-request fallback and explicit `protocol.surfaceCache: "per-request"`
+  opt-out). Stateless endpoints default to compact `application/json`, return
+  `404` (and `204` on CORS preflight) on `/.well-known/oauth-*` probes when
+  OAuth is unconfigured, emit `Server-Timing: chumbo;dur=<ms>`, and add
+  Brotli/Gzip wire compression (`>= 1024` bytes) in `chumbo/node`.
+- **Boundary:** Per-request caller identity, RLS, and `ctx.supabase` isolation
+  remain unchanged; `register` callbacks that read request-varying context
+  automatically bypass the cache.
+
+## 0.15.0: middleware adoption, authoring ergonomics, apps, branded CLIs, and testing
+
+- **Status:** Shipped on 2026-11-23
+- **Motivating cases:** Builders adopting Chumbo onto existing `@supabase/server`
+  functions, shaping multi-profile tool catalogs, shipping turnkey MCP Apps or
+  project-branded CLIs, and proving multi-user RLS isolation in CI needed
+  first-class, zero-lock-in building blocks.
+- **Outcome:** Added `chumbo/middleware` (`withChumbo`, `chumboMcpHandler`,
+  `withMcpCors`, `withMcpTransportArmor`), transport armor and browser CORS,
+  normalized `ctx.client`, ergonomic `ctx.state`/`ctx.sessionState` helpers
+  (`observeResource`/`requireObserved`, `mintPreview`/`consumePreview`,
+  `registerUseWorkspace`), dual-lane `guidedResult`, `fromSupabaseError`,
+  `defineCursor`, `registerCollection`, declarative profiles (`defineProfiles`,
+  `withProfile`, `projectInputFields`, `scopedGuidance`), turnkey MCP Apps
+  (`defineMcpApp`, `registerMcpApp`, `chumbo app`, `chumbo dev --workbench`),
+  local branded CLI scaffolding (`chumbo cli init|status|render|try`),
+  zero-dependency `chumbo/connect`, expanded `chumbo/testing`
+  (`createMcpTestClient`, `createTestAuthHarness`, `assertRlsIsolation`,
+  `lintUnmountedToolReferences`), `chumbo try`, `chumbo surface snapshot|diff`,
+  `chumbo test scaffold`, and `doctor` `context-budget` / SQL `GRANT` checks.
+- **Boundary:** Every new surface is opt-in and separated into explicit subpath
+  exports so Edge Function cold starts stay small.
+
+## 0.14.0: self-hosted Insights and session-backed run correlation
+
+- **Status:** Shipped on 2026-11-23
+- **Motivating cases:** Teams wanting payload-free usage, latency, and run
+  timeline visibility inside their own Supabase project without adopting a
+  hosted observability service.
+- **Outcome:** Added `chumbo setup --insights`, the `chumbo/insights` subpath
+  (`createTelemetrySink`, `composeEventSinks`, `buildRunTimeline`,
+  `collapseStepRepeats`, `createSupabaseInsightsAdapter`), the
+  `chumbo-telemetry@2` migration, and a standalone Supabase Auth dashboard
+  (`insights/index.html`), plus `createRunCorrelation` `onInvalidHandle: "ignore"`
+  and `sessionHeader` support.
+- **Boundary:** Prompts, tool arguments, and results are never stored;
+  `composeEventSinks` lets self-hosted Insights coexist with Chumbo Cloud.
+
 ## 0.13.0: doctor for any Supabase MCP
 
-- **Status:** Release candidate, 2026-11-09
+- **Status:** Shipped on 2026-11-09
 - **Motivating cases:** Supabase now documents its own way to give an app an
   MCP server. Builders on either path need to know whether real clients can
   discover, sign in to, and safely use what they deployed.

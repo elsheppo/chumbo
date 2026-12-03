@@ -55,6 +55,7 @@ locally. For public mode, first apply the generated rate-limit migration with
 
 ### Multi-persona testing, surface lockfiles, and `chumbo/testing`
 
+- **Doctor against any Supabase MCP (`npx chumbo doctor --url ...`):** Works against both Chumbo servers and official `@supabase/server` functions (`withSupabase` / `withOAuthProtectedResource`). Pass `--token <USER_A_JWT> --second-token <USER_B_JWT>` to run the `user-isolation` heuristic across read-only tools, plus `data-api-grants` (catches Postgres `42501` missing Data API grants with SQL `GRANT` remediation), `tool-surface`, and `context-budget` (deterministic cold-start `tools/list` token estimate). Inspect `Server-Timing: chumbo;dur=<ms>` on responses to measure runtime latency.
 - **In-process contract tests (`chumbo/testing`):** Use `createMcpTestClient(app)` with `createTestAuthHarness()`, `assertRlsIsolation(...)`, and `lintUnmountedToolReferences(...)` to verify multi-user RLS isolation and profile description hygiene without external network calls.
 - **Local two-persona runner (`npx chumbo try`):** Run `npx chumbo try <tool> --as user-a,user-b` against local Supabase to compare side-by-side results, byte/token budgets, and RLS isolation (non-read tools fail closed without `--yes`).
 - **Surface lockfiles (`npx chumbo surface`):** Lock the advertised tool catalog with `npx chumbo surface snapshot --yes` (`mcp-surface.lock.json`) and gate CI with `npx chumbo surface diff` to catch breaking schema changes, authority widening, or catalog token regressions.

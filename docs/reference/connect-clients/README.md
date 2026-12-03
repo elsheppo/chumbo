@@ -43,6 +43,13 @@ and results while developing locally against
 the local MCP URL printed by `chumbo dev`. Its port comes from `[api].port` in
 `supabase/config.toml`, with `54321` used only when the project does not set one.
 
+## Generate end-user connection instructions (`chumbo/connect`)
+
+To render auth-mode-aware connection steps for Claude, ChatGPT, Claude Code,
+Cursor, and your project-branded CLI directly inside your own app UI or docs,
+import `describeAgentConnections` and `renderConnectMarkdown` from
+`"chumbo/connect"` (zero runtime dependencies).
+
 ## Verification status
 
 | Client                        | Transport        | Access modes           | Status                                                                                                                 |

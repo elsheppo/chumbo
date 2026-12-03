@@ -74,7 +74,12 @@ Chumbo checks the returned subject and expiry, then gives the handler an
 anonymous Supabase client. The opaque MCP bearer is never used as a Supabase
 user token. If `verify` is omitted, Chumbo verifies a Supabase JWT as before.
 
-Invalid credentials remain `invalid_token`. If token verification succeeds but
+Invalid credentials remain `invalid_token`. When OAuth is not configured
+(`public`, `api-key`, or `bearer`), requests to
+`/.well-known/oauth-protected-resource*` and
+`/.well-known/oauth-authorization-server*` return `404 Not Found` (with `204`
+on CORS `OPTIONS` preflights) so MCP clients fail discovery cleanly instead of
+retrying a `405`. If token verification succeeds but
 the runtime cannot construct the request-scoped Supabase client, the caller
 receives `server_error` and `onError` reports the `runtime` phase with a
 secret-safe configuration message. This distinction keeps credential failures

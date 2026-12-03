@@ -439,17 +439,26 @@ Expected exports:
 {
   ".": "./dist/index.js",
   "./testing": "./dist/testing.js",
-  "./node": "./dist/node.js"
+  "./app": "./dist/app.js",
+  "./cli-host": "./dist/cli-host.js",
+  "./cli-package": "./dist/cli-package.js",
+  "./node": "./dist/node.js",
+  "./insights": "./dist/insights.js",
+  "./middleware": "./dist/middleware.js",
+  "./connect": "./dist/connect.js"
 }
 ```
 
 `chumbo/node` is the standalone-server adapter: `toNodeHandler` bridges a
 fetch-handler app onto `node:http`, and `serve` runs it with Cloud Run's
-`PORT` convention, streamed SSE bodies, and reverse-proxy URL reconstruction
-from `x-forwarded-proto` and `x-forwarded-host`.
+`PORT` convention, Brotli/Gzip wire compression (`>= 1024` bytes, configurable
+via `compression`), single-buffer writes, streamed SSE bodies, disconnect abort
+propagation, and reverse-proxy URL reconstruction from `x-forwarded-proto` and
+`x-forwarded-host`.
 
-The canonical executable is `chumbo` and exposes `setup`, `doctor`, `dev`, and
-`skill` subcommands. The package also retains `supa-mcp` as a transition alias.
+The canonical executable is `chumbo` and exposes `setup`, `status`, `doctor`,
+`dev`, `skill`, `cloud`, `cli`, `app`, `try`, `surface`, and `test`
+subcommands. The package also retains `supa-mcp` as a transition alias.
 
 ## 11. Runtime architecture
 
@@ -523,6 +532,18 @@ Application code owns:
 Every MCP invocation must receive a new immutable context object. No current
 user, organization, token, Supabase client, or authorization decision may be
 stored in a mutable module global.
+
+As of `0.16.0`, stateless endpoints (`protocol.subscriptions === "disabled"`)
+compile and cache capability surfaces per `(profile, scopes)` slice across
+`createSupabaseMcp` and `chumboMcpHandler`, routing per-request caller context
+through `AsyncLocalStorage` so handlers still observe an isolated `ctx`.
+Registration callbacks that read request-varying context properties
+automatically fall back to per-request registration, and
+`protocol.surfaceCache: "per-request"` provides an explicit opt-out. Stateless
+endpoints also default to compact `application/json` responses when clients
+accept JSON, return `404 Not Found` (and `204` on CORS preflight) on
+`/.well-known/oauth-*` discovery probes when OAuth is unconfigured, and emit
+`Server-Timing: chumbo;dur=<ms>`.
 
 Proposed context:
 
@@ -1000,11 +1021,12 @@ npm installation, and release publication remain open release gates.
 
 ## 20. Compatibility policy
 
-Initial pinned dependencies observed on 2026-08-11:
+Current pinned dependencies (as of `0.16.0`):
 
-- `@modelcontextprotocol/server@2.0.0`;
-- `@supabase/server@1.4.1` (public beta under SemVer);
-- Zod 4 compatible with the MCP SDK's Standard Schema support;
+- `@modelcontextprotocol/server@2.0.0` and `@modelcontextprotocol/client@2.0.0`;
+- `@supabase/server@1.9.2` and `@supabase/middleware@1.0.0`;
+- `@supabase/supabase-js@2.105.4`;
+- Zod `^4.2.0` peer dependency (development and generated Edge Function pin: `4.6.7`);
 - a pinned Supabase CLI version in integration CI.
 
 Implementation must re-check current versions and changelogs before installing.

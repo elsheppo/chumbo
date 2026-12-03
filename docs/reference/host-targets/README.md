@@ -66,7 +66,11 @@ mcp/README.md         configuration and verification guidance
 ```
 
 The entry serves the app through `chumbo/node`, a small adapter over
-`node:http` that streams SSE responses and reconstructs public URLs from
+`node:http` that negotiates Brotli/Gzip wire compression (`>= 1024` bytes,
+configurable via `compression` on `toNodeHandler` and `serve`), uses
+single-buffer writes for non-streaming responses, streams SSE responses
+progressively, propagates client disconnect aborts, emits
+`Server-Timing: chumbo;dur=<ms>`, and reconstructs public URLs from
 `x-forwarded-proto` and `x-forwarded-host` behind load balancers. Run it
 directly – Node 22.18+ executes TypeScript natively:
 
