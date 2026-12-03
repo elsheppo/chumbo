@@ -87,8 +87,9 @@ export interface SetupReport {
   verification?: RemoteVerificationEvidence;
 }
 
-export const SUPA_MCP_DOCUMENTATION_SERVER_URL =
-  "https://dxrpeagddrpbezbkgvdv.supabase.co/functions/v1/docs-mcp";
+export const SUPA_MCP_DOCUMENTATION_SERVER_URL = "https://chumbo.dev/mcp";
+export const CHUMBO_DOCUMENTATION_SERVER_URL =
+  SUPA_MCP_DOCUMENTATION_SERVER_URL;
 
 export interface BuildSetupReportOptions {
   command: "setup" | "status";

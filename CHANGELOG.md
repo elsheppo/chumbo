@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.16.1 – 2026-12-03
+
+- Point `npx chumbo setup` agent handoff (`SUPA_MCP_DOCUMENTATION_SERVER_URL`), `README.md`, and the bundled `chumbo` skill to the canonical public documentation and skill MCP server at `https://chumbo.dev/mcp`.
+- Align npm and GitHub frontdoor metadata (`homepage` set to `https://chumbo.dev`, refreshed package description and keywords, and `SECURITY.md` disclosure policy) and bring the published `README.md` and `skills/chumbo/` bundle current with `0.15.0` and `0.16.0` capabilities (`chumbo/middleware`, turnkey `ui://` MCP Apps, branded CLIs, `chumbo/connect`, `chumbo/testing`, `doctor` `context-budget`, compiled stateless surfaces, and `chumbo/node` compression).
+
 ## 0.16.0 – 2026-11-29
 
 - Add resident compiled capability surfaces for stateless MCP endpoints across `createSupabaseMcp` and `chumboMcpHandler`, caching compiled schemas, pre-serialized discovery payloads, and memoized `onSurface` proofs per `(profile, scopes)` slice while isolating per-request caller context through `AsyncLocalStorage`. Registration callbacks that read request-varying context properties automatically fall back to per-request registration, and `protocol.surfaceCache: "per-request"` provides an explicit opt-out.

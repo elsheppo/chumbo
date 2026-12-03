@@ -1,18 +1,21 @@
 <p align="center">
   <a href="https://chumbo.dev">
-    <img src="https://raw.githubusercontent.com/elsheppo/chumbo/main/docs/assets/readme/chumbo-readme-hero.png" alt="Chumbo. MCP made easy on Supabase." width="100%">
+    <img src="https://raw.githubusercontent.com/elsheppo/chumbo/main/docs/assets/readme/chumbo-readme-hero.png" alt="Chumbo – The headless product framework for Supabase." width="100%">
   </a>
 </p>
 
-Chumbo turns an existing Supabase application into a Streamable HTTP MCP server
-running as a Supabase Edge Function. Your application keeps its Auth, Postgres
-data, Row Level Security, Storage, and authorization model. You choose what
-agents can do. Chumbo handles the MCP layer around it.
+Chumbo is the headless product framework for Supabase. It turns an existing
+Supabase project into a Streamable HTTP MCP server, inline `ui://` chat apps,
+and a project-branded terminal CLI – running on Supabase Edge Functions,
+Next.js App Router, or standalone Node. Your application keeps its Auth,
+Postgres data, Row Level Security, Storage, and authorization model. You choose
+what agents can do. Chumbo handles the protocol and operational layer around it.
 
 <p align="center">
   <a href="https://chumbo.dev">Website</a> ·
-  <a href="./docs/reference/getting-started">Getting started</a> ·
-  <a href="./docs/reference/auth-modes">Access modes</a> ·
+  <a href="https://chumbo.dev/docs/">Docs</a> ·
+  <a href="https://chumbo.dev/recipes/">Guides</a> ·
+  <a href="https://chumbo.dev/cloud/">Cloud</a> ·
   <a href="https://www.npmjs.com/package/chumbo">npm</a>
 </p>
 
@@ -51,31 +54,6 @@ reproducibility. The compatibility gate installs the packed package with both
 4.2.0 and 4.6.7 using npm and pnpm, then checks schema composition, TypeScript
 inference, and MCP discovery and calls. Zod 3 and 5 are outside this contract.
 
-### Finish Chumbo Cloud setup with your agent
-
-After Chumbo Cloud installs the observation plane and shows “one code change
-left,” run this from the same Supabase repository:
-
-```sh
-npx chumbo cloud setup
-```
-
-The CLI shows a short pairing code and opens Cloud for approval. Approval is
-bound to the selected project and this CLI instance; it does not copy a browser
-session or Supabase credential to the terminal. Chumbo then finds the approved
-MCP Edge Function, previews a bounded analytics-hook change, and stops for
-confirmation. Deployment remains explicit:
-
-```sh
-npx chumbo cloud setup --deploy --yes
-```
-
-For agents and automation, add `--json`. Pairing information is written to
-stderr while the final machine-readable receipt stays on stdout. JSON mode
-never prompts; without `--yes`, it returns the exact proposed additions with a
-`needs_confirmation` status. Use `--plan` to inspect the same local file change
-without writing it.
-
 The generated server lives at:
 
 ```text
@@ -85,6 +63,52 @@ supabase/functions/mcp/
 ├── deno.json
 ├── index_test.ts
 └── README.md
+```
+
+### Adopt onto an official `@supabase/server` function (`chumbo/middleware`)
+
+Already running an official `@supabase/server` MCP function with `withSupabase`
+and `withOAuthProtectedResource`? Layer Chumbo's transport armor, CORS,
+compiled stateless surfaces, result middleware, lifecycle events, and durable
+state directly into your `@supabase/middleware` pipeline – or let
+`npx chumbo setup` detect and adopt an existing official function safely:
+
+```ts
+import { pipeline } from "npm:@supabase/middleware@1.0.0";
+import {
+  withOAuthProtectedResource,
+  withSupabase,
+} from "npm:@supabase/server@1.9.2";
+import {
+  chumboMcpHandler,
+  withChumbo,
+  withMcpTransportArmor,
+} from "npm:chumbo/middleware";
+import { textResult } from "npm:chumbo";
+
+const app = pipeline(
+  [
+    withMcpTransportArmor(),
+    withOAuthProtectedResource(),
+    withSupabase({ auth: "user" }),
+    withChumbo(),
+  ],
+  chumboMcpHandler(
+    { name: "my-supabase-app", version: "1.0.0" },
+    (server, ctx) => {
+      server.registerTool(
+        "whoami",
+        {
+          description: "Return the signed-in Supabase user ID.",
+          annotations: { readOnlyHint: true },
+        },
+        async () => textResult(`Signed in as ${ctx.subject ?? "anonymous"}`),
+      );
+    },
+  ),
+);
+
+Deno.serve(app);
 ```
 
 ### Write one capability
@@ -155,10 +179,33 @@ With an application-owned OAuth verifier, `ctx.supabase` is anonymous and
 capability code must enforce the caller's application permissions.
 
 You choose the application operations worth exposing and shape each result for
-its real consumer. Chumbo handles the protocol and request-authority boundary
-around that application code.
+its real consumer. For composite keyset cursors, filter-drift protection, and
+automatic key projection, pair `defineCursor` with `registerCollection`; for
+recoverable PostgREST errors (including missing `42501` Data API grants in
+local development), map errors through `fromSupabaseError`. Chumbo handles the
+protocol and request-authority boundary around that application code.
 
-### Project one capability into a branded CLI
+### Render interactive chat views (`ui://` MCP Apps)
+
+When plain text is not enough – review queues, side-by-side diffs, or
+multi-step approvals – register a single-file `ui://` MCP App that renders
+inline inside Claude, ChatGPT, and compatible hosts while calling back through
+the same authenticated `ctx.supabase` tool boundary:
+
+```sh
+npx chumbo app add review-queue
+npx chumbo app build
+npx chumbo dev --function mcp --workbench --app review-queue
+```
+
+`defineMcpApp` and `registerMcpApp` pre-bake tenant presentation metadata,
+derive strict CSP headers, and pair with `chumbo/app` (`createAppWorkspace`,
+`callAppTool`, `createAppMutation`) inside the sandboxed browser view so writes
+remain idempotent across host retries. See
+[Interactive MCP Apps on Supabase](./docs/patterns/mcp-apps-on-supabase) for a
+complete runnable pattern.
+
+### Project capabilities into a branded CLI and client onboarding
 
 A capability can carry an optional command projection while remaining an
 ordinary MCP tool. Define and register it inside the request-scoped
@@ -213,13 +260,20 @@ directly with `server.registerTool()` remain available through the explicit
 `acme run <tool-name> --args '{}'` fallback.
 
 The Node-only `chumbo/cli-host` entry provides browser PKCE login, OS-keychain
-credential storage partitioned by authorization-server issuer, authenticated
-command discovery, logout, and fail-closed write confirmation. The
+credential storage partitioned by authorization-server issuer, headless
+`<BINARY>_TOKEN` / `--token-stdin` authentication, built-in `<binary> skill`
+and `<binary> completions`, authenticated command discovery, logout, and
+fail-closed write confirmation. Scaffold, render, and smoke-test a project CLI
+locally with `npx chumbo cli init --bin acme` and `npx chumbo cli try`. The
 `chumbo/cli-package` entry renders a tiny project-owned npm package whose
 package name, binary, display name, endpoint, support URL, and optional
-“powered by” attribution are configuration. Render options can also set bounded
-license, npm access, and canonical repository metadata. Rendering does not
-publish a package or put Chumbo Cloud in the application's data path.
+“powered by” attribution are configuration. Rendering does not publish a
+package or put Chumbo Cloud in the application's data path.
+
+To generate copy-ready, auth-mode-aware connection instructions for Claude,
+ChatGPT, Claude Code, Cursor (with one-click deeplinks), and your branded CLI,
+use the zero-dependency `chumbo/connect` subpath (`describeAgentConnections`
+and `renderConnectMarkdown`).
 
 <img src="https://raw.githubusercontent.com/elsheppo/chumbo/main/docs/assets/readme/chapter-02-ship.png" alt="" width="100%">
 
@@ -277,6 +331,22 @@ Your MCP URL is:
 ```text
 https://PROJECT_REF.supabase.co/functions/v1/mcp
 ```
+
+### Test multi-persona RLS and lock your tool surface in CI
+
+Prove caller isolation in-process with `chumbo/testing` (`createMcpTestClient`,
+`createTestAuthHarness`, `assertRlsIsolation`, `lintUnmountedToolReferences`)
+or run two-persona comparisons and deterministic catalog checks from the CLI:
+
+```sh
+npx chumbo try list_tasks --as alice,bob --json
+npx chumbo surface snapshot --yes
+npx chumbo surface diff
+```
+
+`mcp-surface.lock.json` is Git-committable so CI catches accidental tool
+removals, authority-widening scope changes, or cold-start token regressions
+before deploy.
 
 ### Verify any Supabase MCP
 
@@ -457,15 +527,17 @@ your capabilities, application checks, grants, and RLS policies
 
 ### Choose the result for its consumer
 
-| Helper                            | Use it for                                                              |
-| --------------------------------- | ----------------------------------------------------------------------- |
-| `textResult(text)`                | Purpose-written output for agents and people                            |
-| `structuredResult(value)`         | Typed clients or UI consumers; declare the matching tool `outputSchema` |
-| `renderResult(value, render)`     | A deliberate text and structured-data hybrid                            |
-| `resourceResult(text, link)`      | A concise reading card whose full body is served through MCP Resources  |
-| `errorResult(message, nextStep?)` | A failure that tells the agent how to recover                           |
-| `appendResultText(result, text)`  | Optional model-facing guidance after a successful authored result       |
-| `prependResultText(result, text)` | Optional model-facing context before a successful authored result       |
+| Helper                            | Use it for                                                                 |
+| --------------------------------- | -------------------------------------------------------------------------- |
+| `textResult(text)`                | Purpose-written output for agents and people                               |
+| `structuredResult(value)`         | Typed clients or UI consumers; declare the matching tool `outputSchema`    |
+| `renderResult(value, render)`     | A deliberate text and structured-data hybrid                               |
+| `guidedResult(options)`           | Dual-lane result with bounded `next` / `warnings` operational guidance     |
+| `resourceResult(text, link)`      | A concise reading card whose full body is served through MCP Resources     |
+| `fromSupabaseError(error, map?)`  | Domain-explicit recovery from PostgREST/Auth errors (plus dev `42501` aid) |
+| `errorResult(message, nextStep?)` | A failure that tells the agent how to recover                              |
+| `appendResultText(result, text)`  | Optional model-facing guidance after a successful authored result          |
+| `prependResultText(result, text)` | Optional model-facing context before a successful authored result          |
 
 Shape each result around the consumer's next reasoning or interaction step.
 Preserve useful identifiers, omit internal fields, and use Resources or
@@ -622,6 +694,22 @@ emit lifecycle v1 exactly as before. A run handle is correlation, not
 authorization or execution. Auth, scopes, grants, RLS, and your application's
 data-plane checks remain authoritative.
 
+### Connect to Chumbo Cloud (optional)
+
+When you pair a project with [Chumbo Cloud](https://chumbo.dev/cloud/) for
+hosted payload-free analytics, run timelines, surface inspection, or branded
+CLI workflows, finish wiring from your repository with:
+
+```sh
+npx chumbo cloud setup
+npx chumbo cloud setup --deploy --yes
+```
+
+The CLI displays a short PKCE-bound pairing code for browser approval without
+copying a browser session or Supabase credential to your terminal, previews the
+exact analytics-hook addition (`--plan` / `--json` supported for agents), and
+composes cleanly alongside self-hosted Insights.
+
 ### Opt into small durable state
 
 Most Chumbo servers should remain stateless. An authenticated capability that
@@ -673,14 +761,14 @@ storage, not a resident actor or Durable Object runtime.
 
 Chumbo keeps Edge Function runtimes lightweight by separating server, client, testing, and CLI surfaces into explicit subpaths:
 
-- `chumbo` — server runtime (`createSupabaseMcp`), result/guidance contracts (`guidedResult`, `fromSupabaseError`, `collectionResult`, `defineCursor`, `registerCollection`), capability profiles (`defineProfiles`, `withProfile`, `projectInputFields`, `scopedGuidance`), stateful coordination (`observeResource`, `requireObserved`, `mintPreview`, `consumePreview`, `registerUseWorkspace`), and MCP Apps (`defineMcpApp`, `registerMcpApp`).
-- `chumbo/middleware` — `@supabase/middleware` pipeline entries (`withChumbo`, `chumboMcpHandler`, `withMcpCors`, `withMcpTransportArmor`) for composing Chumbo on top of an official `@supabase/server` MCP function.
-- `chumbo/testing` — in-process multi-persona test client (`createMcpTestClient`, `createTestAuthHarness`, `lintUnmountedToolReferences`, `assertRlsIsolation`, `estimateCatalogTokens`, `diffSurfaceSnapshots`).
-- `chumbo/app` — browser MCP App workspace helpers (`createAppWorkspace`, `readAppPresentation`, `applyAppPresentation`, `callAppTool`, `createAppMutation`).
-- `chumbo/connect` — zero-dependency, auth-mode-aware connection descriptors (`describeAgentConnections`, `renderConnectMarkdown`) for Claude, ChatGPT, Claude Code, Cursor, and project CLIs.
-- `chumbo/cli-host` & `chumbo/cli-package` — project-branded CLI runtime (OAuth PKCE keychain, headless `<BINARY>_TOKEN` / `--token-stdin`, HMAC-partitioned discovery cache, `<binary> skill`, `<binary> completions`) and manifest-backed safe-update package planning.
-- `chumbo/insights` — payload-free self-hosted telemetry sinks and run timeline helpers.
-- `chumbo/node` — standalone Node HTTP server adapter (`toNodeHandler`, `serve`) with automatic Brotli/Gzip wire compression (`>= 1024` bytes, configurable via `compression`), single-buffer writes, and progressive SSE streaming.
+- `chumbo` – server runtime (`createSupabaseMcp`), result and guidance contracts (`guidedResult`, `fromSupabaseError`, `collectionResult`, `defineCursor`, `registerCollection`), capability profiles (`defineProfiles`, `withProfile`, `projectInputFields`, `scopedGuidance`), stateful coordination (`observeResource`, `requireObserved`, `mintPreview`, `consumePreview`, `registerUseWorkspace`), and MCP Apps (`defineMcpApp`, `registerMcpApp`).
+- `chumbo/middleware` – `@supabase/middleware` pipeline entries (`withChumbo`, `chumboMcpHandler`, `withMcpCors`, `withMcpTransportArmor`) for composing Chumbo onto an official `@supabase/server` MCP function.
+- `chumbo/testing` – in-process multi-persona test client (`createMcpTestClient`, `createTestAuthHarness`, `lintUnmountedToolReferences`, `assertRlsIsolation`, `estimateCatalogTokens`, `diffSurfaceSnapshots`).
+- `chumbo/app` – browser MCP App workspace helpers (`createAppWorkspace`, `readAppPresentation`, `applyAppPresentation`, `callAppTool`, `createAppMutation`).
+- `chumbo/connect` – zero-dependency, auth-mode-aware connection descriptors (`describeAgentConnections`, `renderConnectMarkdown`) for Claude, ChatGPT, Claude Code, Cursor, and project CLIs.
+- `chumbo/cli-host` & `chumbo/cli-package` – project-branded CLI runtime (OAuth PKCE keychain, headless `<BINARY>_TOKEN` / `--token-stdin`, HMAC-partitioned discovery cache, `<binary> skill`, `<binary> completions`) and manifest-backed safe-update package planning.
+- `chumbo/insights` – payload-free self-hosted telemetry sinks (`createTelemetrySink`, `composeEventSinks`, `buildRunTimeline`, `createSupabaseInsightsAdapter`).
+- `chumbo/node` – standalone Node HTTP server adapter (`toNodeHandler`, `serve`) with automatic Brotli/Gzip wire compression (`>= 1024` bytes, configurable via `compression`), single-buffer writes, and progressive SSE streaming.
 
 Local developer CLI commands support `--plan`, `--yes`, and `--json` for non-interactive automation:
 
@@ -704,28 +792,29 @@ that starting point:
 - [Observation before action](./docs/patterns/observation-before-action)
 - [Different capability surfaces](./docs/patterns/privileged-capabilities)
 - [Interactive MCP Apps on Supabase](./docs/patterns/mcp-apps-on-supabase)
+- [Self-hosted Insights](./docs/patterns/self-hosted-insights)
 - [Clean client-facing URLs](./docs/reference/clean-urls)
 - Project-local capability guidance with `npx chumbo skill install`
 
 These are composition patterns, not additional frameworks or required product
 architecture.
 
-### Reference project
+### Reference project and public docs MCP
 
-This repository includes an open-source Supabase reference project. Its
-patterns run through the real MCP transport against local Postgres. The suite
-covers two-user RLS isolation, explicit result contracts, many row-defined MCP
-surfaces, composed user and application identities, and interactive MCP Apps.
+This repository includes an open-source Supabase reference project whose
+patterns run through the real MCP transport against local Postgres across
+two-user RLS isolation, explicit result contracts, row-defined MCP surfaces,
+composed user and application identities, and interactive MCP Apps.
 
-The public documentation MCP is available at:
+Chumbo's public Streamable HTTP documentation and skill MCP is available at:
 
 ```text
-https://dxrpeagddrpbezbkgvdv.supabase.co/functions/v1/docs-mcp
+https://chumbo.dev/mcp
 ```
 
-Its tools search Chumbo's own guides and return complete documents through MCP
-Resources. It links to official Supabase documentation for the platform
-underneath instead of reproducing it.
+Connect any MCP client (`claude mcp add --transport http chumbo-docs https://chumbo.dev/mcp`)
+to search Chumbo's 26 engineering guides, fetch complete Markdown recipes, or
+read the version-matched `SKILL.md` and API reference.
 
 To rebuild the reference project from a clean clone:
 
@@ -736,40 +825,48 @@ pnpm reference:check
 
 ## Bounded list and search responses
 
-Chumbo 0.11 adds collection building blocks. They make compact, navigable pages
-easy to implement while you keep control of queries, authorization and response
-meaning. Existing tools and single-record helpers keep their current behavior.
+`collectionInputSchema`, `collectionOutputSchema`, `collectionResult`,
+`defineCursor`, and `registerCollection` make compact, navigable pages easy to
+implement while you keep control of queries, authorization, and response
+meaning.
 
 The `list_tasks` capability above demonstrates the default text contract.
-
 Defaults are 20 records per page, at most 100, and 16 KiB for the complete
-serialized result. Fetch one extra record to detect continuation. The helper
-bounds the returned prefix by count and bytes and includes an exact next call
-from the last returned cursor. Supply safe filter arguments when your query
-has filters. A first item that cannot fit returns an explicit recoverable error;
-add `onOversizedItem` to point to your implemented detail tool or Resource.
+serialized result. Fetch one extra record (`limit + 1`) to detect continuation.
+The helper bounds the returned prefix by count and bytes and includes an exact
+next call from the last returned cursor. Bind active filters into composite
+keyset cursors with `defineCursor` so filter drift fails closed instead of
+silently scrambling pages. A first item that cannot fit returns an explicit
+recoverable error; add `onOversizedItem` to point to your detail tool or
+Resource.
 
 Text is the default and requires a deliberate renderer. For typed clients use
-`mode: "structured"` with `collectionOutputSchema(taskSummary)`; for both consumers
-use `mode: "hybrid"` plus that output schema. Both lanes describe the same page.
-Additive result middleware also respects the complete collection budget.
+`mode: "structured"` with `collectionOutputSchema(taskSummary)`; for both
+consumers use `mode: "hybrid"` plus that output schema. Both lanes describe the
+same page, and additive result middleware respects the complete collection
+budget.
 
-The builder owns semantic cursor validation and stable ordering. Each page uses
-the current caller's authority; a cursor does not grant access or promise a
-snapshot. The shipped [result-design guide](skills/chumbo/references/results.md)
-covers filters, live-data consistency, details, mutation receipts and recovery.
+Each page uses the current caller's authority; a cursor never grants access or
+promises a snapshot. The shipped
+[result-design guide](./skills/chumbo/references/results.md) covers filters,
+live-data consistency, details, mutation receipts, and recovery.
 
 ## Documentation
 
+- [API and CLI reference (`chumbo.dev/docs`)](https://chumbo.dev/docs/)
+- [Engineering guides and recipes (`chumbo.dev/recipes`)](https://chumbo.dev/recipes/)
+- [Agent overview (`chumbo.dev/llms.txt`)](https://chumbo.dev/llms.txt)
 - [Five-step getting started guide](./docs/reference/getting-started)
 - [Choose an access mode](./docs/reference/auth-modes)
 - [Connect an MCP client](./docs/reference/connect-clients)
+- [Host targets (Edge Functions, Next.js, Node)](./docs/reference/host-targets)
 - [Give an MCP a clean product URL](./docs/reference/clean-urls)
 - [Runnable patterns](./docs/patterns)
 - [Examples](./examples)
 - [Architecture and protocol contract](./SPEC.md)
 - [Roadmap](./ROADMAP.md)
 - [Changelog](./CHANGELOG.md)
+- [Security policy](./SECURITY.md)
 
 For automation, use `npx chumbo setup --plan --json` to inspect changes and
 `--yes --json` to apply them without prompts. Run `npx chumbo --help` for the

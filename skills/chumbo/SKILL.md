@@ -1,6 +1,6 @@
 ---
 name: chumbo
-description: Turn existing Supabase applications into end-user-facing Streamable HTTP MCP servers. Use for installing, configuring, developing, debugging, testing, deploying, or upgrading the chumbo package, including when a user asks generically to add MCP capabilities to a Supabase app, a Next.js application, or a Node service on Cloud Run or similar hosts. Covers tools, Resources, prompts, MCP Apps, authentication, RLS, host targets, and result design.
+description: Turn existing Supabase applications into headless, end-user-facing Streamable HTTP MCP servers, inline ui:// MCP Apps, and project-branded CLIs. Use for installing, configuring, developing, debugging, testing, deploying, or upgrading the chumbo package across Supabase Edge Functions, Next.js App Router, standalone Node servers, and @supabase/middleware pipelines. Covers tools, Resources, prompts, MCP Apps, authentication, RLS, capability profiles, testing, Insights, and result design.
 ---
 
 # Build MCP servers for Supabase apps
@@ -218,12 +218,13 @@ compositions without adding its concepts to the ordinary starter.
 ## Use the project's actual version
 
 The installed dependency, Deno import, and TypeScript types define what the
-project can use. Deployed response headers describe what is live. When public
-documentation is available through the docs MCP, inspect the returned
-`packageVersion` before applying an API to an older project:
+project can use. Deployed response headers (`x-chumbo-version`) describe what is
+live. When querying Chumbo's public documentation and skill MCP, check
+`serverInfo.version` on initialization before applying newer APIs to an older
+project:
 
 ```text
-https://dxrpeagddrpbezbkgvdv.supabase.co/functions/v1/docs-mcp
+https://chumbo.dev/mcp
 ```
 
 ## Success

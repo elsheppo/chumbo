@@ -1,7 +1,7 @@
 {
   "name": "chumbo",
-  "version": "0.16.0",
-  "description": "MCP made easy on Supabase.",
+  "version": "0.16.1",
+  "description": "The headless product framework for Supabase. Build MCP servers, inline chat apps, and branded CLIs on Supabase Auth, Postgres, and RLS.",
   "type": "module",
   "license": "MIT",
   "author": "Shep Bryan",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "git+https://github.com/elsheppo/chumbo.git"
   },
-  "homepage": "https://github.com/elsheppo/chumbo#readme",
+  "homepage": "https://chumbo.dev",
   "bugs": {
     "url": "https://github.com/elsheppo/chumbo/issues"
   },
@@ -17,10 +17,16 @@
     "supabase",
     "mcp",
     "model-context-protocol",
-    "edge-functions",
-    "oauth",
+    "mcp-server",
+    "mcp-apps",
+    "postgres",
     "rls",
-    "mcp-server"
+    "oauth",
+    "edge-functions",
+    "nextjs",
+    "cli",
+    "typescript",
+    "headless"
   ],
   "engines": {
     "node": ">=22"
